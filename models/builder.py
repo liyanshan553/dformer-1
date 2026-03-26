@@ -68,6 +68,8 @@ class EncoderDecoder(nn.Module):
         super(EncoderDecoder, self).__init__()
         self.norm_layer = norm_layer
         self.cfg = cfg
+        self.decoder_requires_modal = False
+        self.boundary_loss_weight = getattr(cfg, "boundary_loss_weight", 0.0)
 
         if cfg.backbone == "DFormer-Large":
             from .encoders.DFormer import DFormer_Large as backbone
@@ -144,6 +146,21 @@ class EncoderDecoder(nn.Module):
                 self.aux_rate = cfg.aux_rate
                 print("aux rate is set to", str(self.aux_rate))
                 self.aux_head = FCNHead(self.channels[2], cfg.num_classes, norm_layer=norm_layer)
+
+        elif cfg.decoder == "ham_detail":
+            logger.info("Using Ham Detail Decoder")
+            from .decoders.ham_detail_head import LightHamDetailHead as DecoderHead
+
+            self.decoder_requires_modal = True
+            self.decode_head = DecoderHead(
+                in_channels=self.channels,
+                in_index=[0, 1, 2, 3],
+                num_classes=cfg.num_classes,
+                norm_cfg=norm_cfg,
+                channels=cfg.decoder_embed_dim,
+                ham_channels=cfg.decoder_embed_dim,
+                detail_channels=getattr(cfg, "detail_channels", max(cfg.decoder_embed_dim // 4, 64)),
+            )
 
         elif cfg.decoder == "UPernet":
             logger.info("Using Upernet Decoder")
@@ -230,25 +247,50 @@ class EncoderDecoder(nn.Module):
         x = self.backbone(rgb, modal_x)
         if len(x) == 2:  # if output is (rgb,depth) only use rgb
             x = x[0]
-        out = self.decode_head.forward(x)
+        boundary_logits = None
+        if self.decoder_requires_modal:
+            out = self.decode_head(x, modal_x)
+        else:
+            out = self.decode_head(x)
+        if isinstance(out, tuple):
+            out, boundary_logits = out
         out = F.interpolate(out, size=orisize[-2:], mode="bilinear", align_corners=False)
+        if boundary_logits is not None:
+            boundary_logits = F.interpolate(boundary_logits, size=orisize[-2:], mode="bilinear", align_corners=False)
         if self.aux_head:
             aux_fm = self.aux_head(x[0][self.aux_index])
             aux_fm = F.interpolate(aux_fm, size=orisize[2:], mode="bilinear", align_corners=False)
-            return out, aux_fm
-        return out
+            return out, aux_fm, boundary_logits
+        return out, None, boundary_logits
+
+    def _build_boundary_target(self, label):
+        valid = label != self.cfg.background
+        boundary = torch.zeros_like(label, dtype=torch.bool)
+
+        diff_down = valid[:, 1:, :] & valid[:, :-1, :] & (label[:, 1:, :] != label[:, :-1, :])
+        diff_right = valid[:, :, 1:] & valid[:, :, :-1] & (label[:, :, 1:] != label[:, :, :-1])
+
+        boundary[:, 1:, :] = boundary[:, 1:, :] | diff_down
+        boundary[:, :-1, :] = boundary[:, :-1, :] | diff_down
+        boundary[:, :, 1:] = boundary[:, :, 1:] | diff_right
+        boundary[:, :, :-1] = boundary[:, :, :-1] | diff_right
+
+        boundary = boundary.float().unsqueeze(1)
+        valid = valid.unsqueeze(1)
+        return boundary, valid
 
     def forward(self, rgb, modal_x=None, label=None):
         # print('builder',rgb.shape,modal_x.shape)
-        if self.aux_head:
-            out, aux_fm = self.encode_decode(rgb, modal_x)
-        else:
-            out = self.encode_decode(rgb, modal_x)
+        out, aux_fm, boundary_logits = self.encode_decode(rgb, modal_x)
         if label is not None:
             loss = self.criterion(out, label.long())[label.long() != self.cfg.background].mean()
-            if self.aux_head:
+            if aux_fm is not None:
                 loss += (
                     self.aux_rate * self.criterion(aux_fm, label.long())[label.long() != self.cfg.background].mean()
                 )
+            if boundary_logits is not None and self.boundary_loss_weight > 0:
+                boundary_target, valid_mask = self._build_boundary_target(label.long())
+                boundary_loss = F.binary_cross_entropy_with_logits(boundary_logits, boundary_target, reduction="none")
+                loss += self.boundary_loss_weight * boundary_loss[valid_mask].mean()
             return loss
         return out

@@ -204,7 +204,13 @@ with Engine(custom_parser=parser) as engine:
         base_lr = config.lr
 
     params_list = []
-    params_list = group_weight(params_list, model, BatchNorm2d, base_lr)
+    if config.decoder == "ham_detail":
+        decoder_lr_mult = getattr(config, "decoder_lr_mult", 2.0)
+        logger.info(f"using separate lr for ham_detail decoder, multiplier={decoder_lr_mult}")
+        params_list = group_weight(params_list, model.backbone, BatchNorm2d, base_lr)
+        params_list = group_weight(params_list, model.decode_head, BatchNorm2d, base_lr * decoder_lr_mult)
+    else:
+        params_list = group_weight(params_list, model, BatchNorm2d, base_lr)
     # params_list = configure_optimizers(model, base_lr, config.weight_decay)
 
     if config.optimizer == "AdamW":

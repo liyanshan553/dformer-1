@@ -12,5 +12,5 @@ config = C
 C.seed = 12345
 
 # remoteip = os.popen('pwd').read()
-C.root_dir = "datasets"  # os.path.abspath(os.path.join(os.getcwd(), './'))
+C.root_dir = "/public/home/pzeng/work/LYS/datasets"
 C.abs_dir = osp.realpath(".")
